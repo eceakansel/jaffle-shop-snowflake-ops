@@ -1,0 +1,168 @@
+# =============================================================================
+# jaffle-shop-snowflake-ops | Consolidated Multi-Env CD (dev / uat / prod)
+# =============================================================================
+# Automatically deploys & builds on push to `develop`, `uat`, or `main`, or via
+# manual `workflow_dispatch` with an environment selector.
+# =============================================================================
+
+name: dbt Deploy (dev / uat / prod)
+
+on:
+  push:
+    branches: [develop, uat, main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment to deploy"
+        type: choice
+        options: [dev, uat, prod]
+        default: dev
+      refresh_uat_from_prod:
+        description: "Zero-copy refresh UAT Silver/Gold from PROD before building (uat only)"
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  resolve-env:
+    name: Resolve Deployment Environment
+    runs-on: ubuntu-latest
+    outputs:
+      env_l: ${{ steps.map.outputs.env_l }}
+      env_u: ${{ steps.map.outputs.env_u }}
+      dbt_projects_db: ${{ steps.map.outputs.dbt_projects_db }}
+      ops_db: ${{ steps.map.outputs.ops_db }}
+      bronze_db: ${{ steps.map.outputs.bronze_db }}
+      silver_db: ${{ steps.map.outputs.silver_db }}
+      gold_db: ${{ steps.map.outputs.gold_db }}
+      sf_role: ${{ steps.map.outputs.sf_role }}
+      sf_warehouse: ${{ steps.map.outputs.sf_warehouse }}
+    steps:
+      - id: map
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            ENV_L="${{ inputs.environment }}"
+          elif [[ "${{ github.ref }}" == "refs/heads/main" ]]; then
+            ENV_L="prod"
+          elif [[ "${{ github.ref }}" == "refs/heads/uat" ]]; then
+            ENV_L="uat"
+          else
+            ENV_L="dev"
+          fi
+          ENV_U=$(echo "${ENV_L}" | tr '[:lower:]' '[:upper:]')
+          {
+            echo "env_l=${ENV_L}"
+            echo "env_u=${ENV_U}"
+            echo "dbt_projects_db=DBT_PROJECTS_${ENV_U}"
+            echo "ops_db=DBT_OPS_${ENV_U}"
+            echo "bronze_db=${ENV_U}_BRONZE"
+            echo "silver_db=${ENV_U}_SILVER"
+            echo "gold_db=${ENV_U}_GOLD"
+            echo "sf_role=DBT_OPS_${ENV_U}_ADMIN"
+            echo "sf_warehouse=DBT_OPS_${ENV_U}_WH"
+          } >> "${GITHUB_OUTPUT}"
+
+  deploy:
+    name: Deploy JAFFLE_SHOP → ${{ needs.resolve-env.outputs.env_l }}
+    needs: resolve-env
+    runs-on: ubuntu-latest
+    environment: ${{ needs.resolve-env.outputs.env_l }}
+    concurrency:
+      group: dbt-cd-${{ needs.resolve-env.outputs.env_l }}
+      cancel-in-progress: false
+    env:
+      SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+      SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_CD_USER }}
+      SNOWFLAKE_ROLE: ${{ needs.resolve-env.outputs.sf_role }}
+      SNOWFLAKE_WAREHOUSE: ${{ needs.resolve-env.outputs.sf_warehouse }}
+      ENV_L: ${{ needs.resolve-env.outputs.env_l }}
+      DBT_PROJECTS_DB: ${{ needs.resolve-env.outputs.dbt_projects_db }}
+      OPS_DB: ${{ needs.resolve-env.outputs.ops_db }}
+      BRONZE_DB: ${{ needs.resolve-env.outputs.bronze_db }}
+      SILVER_DB: ${{ needs.resolve-env.outputs.silver_db }}
+      GOLD_DB: ${{ needs.resolve-env.outputs.gold_db }}
+      TARGET_PROJECT_FQN: ${{ needs.resolve-env.outputs.dbt_projects_db }}.PROJECTS.JAFFLE_SHOP
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Snowflake CLI with OIDC
+        uses: snowflakedb/snowflake-actions@v3
+        with:
+          use-oidc: true
+          cli-version: "3.16"
+
+      - name: Verify Snowflake OIDC connection
+        run: snow connection test -x
+
+      - name: Optional zero-copy refresh UAT Silver/Gold from PROD
+        if: ${{ needs.resolve-env.outputs.env_l == 'uat' && inputs.refresh_uat_from_prod }}
+        run: |
+          set -euo pipefail
+          snow sql -x -q "
+            CREATE OR REPLACE DATABASE UAT_SILVER CLONE PROD_SILVER;
+            CREATE OR REPLACE DATABASE UAT_GOLD   CLONE PROD_GOLD;
+          "
+
+      - name: Vendor dbt packages locally (Snowflake Trial compatible)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet dbt-core dbt-snowflake
+          dbt deps
+
+      - name: Deploy DBT PROJECT object
+        run: |
+          set -euo pipefail
+          snow dbt deploy JAFFLE_SHOP \
+            --source . \
+            --database "${DBT_PROJECTS_DB}" \
+            --schema "PROJECTS" \
+            --default-target "${ENV_L}" \
+            --no-auto-compile \
+            --exclude-gitignore \
+            --force \
+            -x
+
+      - name: Run dbt build in Snowflake
+        run: |
+          set -euo pipefail
+          VARS_JSON=$(python3 -c "
+          import json, os
+          print(json.dumps({
+              'env': os.environ['ENV_L'],
+              'bronze_database': os.environ['BRONZE_DB'],
+              'silver_database': os.environ['SILVER_DB'],
+              'gold_database': os.environ['GOLD_DB'],
+          }))
+          ")
+          snow dbt execute \
+            --database "${DBT_PROJECTS_DB}" \
+            --schema "PROJECTS" \
+            -x \
+            JAFFLE_SHOP \
+            build --target "${ENV_L}" --vars "${VARS_JSON}"
+
+      - name: Sync execution & manifest artifacts into DBT_OPS
+        run: |
+          set -euo pipefail
+          snow sql -x -q "
+            CALL ${OPS_DB}.ARTIFACTS.SP_INGEST_LATEST_RUN('${TARGET_PROJECT_FQN}');
+            CALL ${OPS_DB}.ARTIFACTS.SP_INGEST_MANIFEST_AND_FRESHNESS('${TARGET_PROJECT_FQN}');
+          "
+
+      - name: Write GitHub Step Summary
+        if: always()
+        run: |
+          {
+            echo "## dbt Deployment Summary (${ENV_L})"
+            echo "- **Project:** \`${TARGET_PROJECT_FQN}\`"
+            echo "- **Medallion DBs:** Bronze=\`${BRONZE_DB}\`, Silver=\`${SILVER_DB}\`, Gold=\`${GOLD_DB}\`"
+            echo "- **Ops DB:** \`${OPS_DB}\`"
+            echo "- **Commit:** \`${GITHUB_SHA}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"

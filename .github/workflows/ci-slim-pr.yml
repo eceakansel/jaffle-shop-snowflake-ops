@@ -1,0 +1,206 @@
+# =============================================================================
+# jaffle-shop-snowflake-ops | Consolidated Promotion Slim CI (dev→uat & uat→prod)
+# =============================================================================
+# Dynamically resolves the target environment from `github.base_ref`:
+#   - PR -> `uat`  : RO UAT_BRONZE | Zero-copy clones UAT_SILVER & UAT_GOLD | OIDC `ci_uat`
+#   - PR -> `main` : RO PROD_BRONZE | Zero-copy clones PROD_SILVER & PROD_GOLD | OIDC `ci_prod`
+# =============================================================================
+
+name: dbt Slim CI (PR)
+
+on:
+  pull_request:
+    branches: [uat, main]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: dbt-slim-ci-${{ github.base_ref }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  resolve-env:
+    name: Resolve Target Environment
+    runs-on: ubuntu-latest
+    outputs:
+      env_label: ${{ steps.map.outputs.env_label }}
+      gh_env: ${{ steps.map.outputs.gh_env }}
+      dbt_projects_db: ${{ steps.map.outputs.dbt_projects_db }}
+      ref_project_fqn: ${{ steps.map.outputs.ref_project_fqn }}
+      bronze_db: ${{ steps.map.outputs.bronze_db }}
+      silver_db: ${{ steps.map.outputs.silver_db }}
+      gold_db: ${{ steps.map.outputs.gold_db }}
+      ci_target: ${{ steps.map.outputs.ci_target }}
+      sf_role: ${{ steps.map.outputs.sf_role }}
+      sf_warehouse: ${{ steps.map.outputs.sf_warehouse }}
+    steps:
+      - id: map
+        run: |
+          if [[ "${{ github.base_ref }}" == "main" ]]; then
+            ENV_U="PROD"; ENV_L="prod"
+          else
+            ENV_U="UAT"; ENV_L="uat"
+          fi
+          {
+            echo "env_label=${ENV_L}"
+            echo "gh_env=ci_${ENV_L}"
+            echo "dbt_projects_db=DBT_PROJECTS_${ENV_U}"
+            echo "ref_project_fqn=DBT_PROJECTS_${ENV_U}.PROJECTS.JAFFLE_SHOP"
+            echo "bronze_db=${ENV_U}_BRONZE"
+            echo "silver_db=${ENV_U}_SILVER"
+            echo "gold_db=${ENV_U}_GOLD"
+            echo "ci_target=ci_${ENV_L}"
+            echo "sf_role=DBT_OPS_${ENV_U}_EXECUTOR"
+            echo "sf_warehouse=DBT_OPS_${ENV_U}_WH"
+          } >> "${GITHUB_OUTPUT}"
+
+  slim-ci:
+    name: Slim CI [${{ needs.resolve-env.outputs.env_label }}] (PR #${{ github.event.pull_request.number }})
+    needs: resolve-env
+    runs-on: ubuntu-latest
+    environment: ${{ needs.resolve-env.outputs.gh_env }}
+    env:
+      SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+      SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_CI_USER }}
+      SNOWFLAKE_ROLE: ${{ needs.resolve-env.outputs.sf_role }}
+      SNOWFLAKE_WAREHOUSE: ${{ needs.resolve-env.outputs.sf_warehouse }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      DBT_PROJECTS_DB: ${{ needs.resolve-env.outputs.dbt_projects_db }}
+      REF_PROJECT_FQN: ${{ needs.resolve-env.outputs.ref_project_fqn }}
+      PR_PROJECT_NAME: JAFFLE_SHOP_PR_${{ github.event.pull_request.number }}
+      BRONZE_DB: ${{ needs.resolve-env.outputs.bronze_db }}
+      SILVER_DB: ${{ needs.resolve-env.outputs.silver_db }}
+      GOLD_DB: ${{ needs.resolve-env.outputs.gold_db }}
+      CI_TARGET: ${{ needs.resolve-env.outputs.ci_target }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Snowflake CLI with OIDC
+        uses: snowflakedb/snowflake-actions@v3
+        with:
+          use-oidc: true
+          cli-version: "3.16"
+
+      - name: Verify Snowflake OIDC connection
+        run: snow connection test -x
+
+      - name: Zero-copy clone Silver & Gold databases for PR
+        run: |
+          set -euo pipefail
+          for DB in "${SILVER_DB}" "${GOLD_DB}"; do
+            PR_DB="${DB}_PR_${PR_NUMBER}"
+            echo "Zero-copy cloning ${DB} -> ${PR_DB}..."
+            snow sql -x -q "
+              CREATE OR REPLACE DATABASE ${PR_DB}
+                CLONE ${DB}
+                COMMENT = 'Ephemeral zero-copy clone for GitHub PR #${PR_NUMBER}';
+            "
+          done
+
+      - name: Vendor dbt packages locally (Snowflake Trial compatible)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet dbt-core dbt-snowflake
+          dbt deps
+
+      - name: Deploy ephemeral PR DBT PROJECT object
+        run: |
+          set -euo pipefail
+          snow dbt deploy "${PR_PROJECT_NAME}" \
+            --source . \
+            --database "${DBT_PROJECTS_DB}" \
+            --schema "DBT_CI" \
+            --default-target "${CI_TARGET}" \
+            --no-auto-compile \
+            --exclude-gitignore \
+            --force \
+            -x
+
+      - name: Check reference state availability
+        id: ref_state
+        run: |
+          set -euo pipefail
+          RAW=$(snow sql -x --format json -q "
+            SELECT SYSTEM\$DBT_GET_LAST_SUCCESSFUL_RUN_TARGET('${REF_PROJECT_FQN}') AS state_target;
+          " 2>/dev/null || echo "[]")
+
+          HAS_STATE=$(python3 -c "
+          import json, sys
+          try:
+              rows = json.loads(sys.stdin.read().strip())
+              row = rows[-1][0] if (rows and isinstance(rows[0], list)) else (rows[0] if rows else {})
+              val = row.get('STATE_TARGET') or row.get('state_target')
+              print('true' if val else 'false')
+          except Exception:
+              print('false')
+          " <<< "${RAW}")
+          echo "has_state=${HAS_STATE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Execute native dbt Slim CI on Snowflake
+        id: dbt_exec
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          VARS_JSON=$(python3 -c "
+          import json, os
+          n = int(os.environ['PR_NUMBER'])
+          print(json.dumps({
+              'env': 'ci',
+              'pr_number': n,
+              'bronze_database': os.environ['BRONZE_DB'],
+              'silver_database': f\"{os.environ['SILVER_DB']}_PR_{n}\",
+              'gold_database': f\"{os.environ['GOLD_DB']}_PR_{n}\",
+          }))
+          ")
+          echo "Passing --vars: ${VARS_JSON}"
+
+          if [[ "${{ steps.ref_state.outputs.has_state }}" == "true" ]]; then
+            snow dbt execute \
+              --database "${DBT_PROJECTS_DB}" \
+              --schema "DBT_CI" \
+              -x \
+              --import "SYSTEM\$DBT_GET_LAST_SUCCESSFUL_RUN_TARGET('${REF_PROJECT_FQN}') AS 'state'" \
+              "${PR_PROJECT_NAME}" \
+              build --target "${CI_TARGET}" --state ./imports/state --defer --select "state:modified+" --vars "${VARS_JSON}"
+          else
+            echo "::warning::No previous successful run for ${REF_PROJECT_FQN}; falling back to full build."
+            snow dbt execute \
+              --database "${DBT_PROJECTS_DB}" \
+              --schema "DBT_CI" \
+              -x \
+              "${PR_PROJECT_NAME}" \
+              build --target "${CI_TARGET}" --vars "${VARS_JSON}"
+          fi
+
+      - name: Post sticky PR summary comment from run_results.json
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          DBT_EXEC_OUTCOME: ${{ steps.dbt_exec.outcome }}
+          SLIM_CI_ACTIVE: ${{ steps.ref_state.outputs.has_state }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/post_pr_summary.py \
+            --database "${DBT_PROJECTS_DB}" \
+            --schema "DBT_CI" \
+            --project "${PR_PROJECT_NAME}" \
+            --pr-number "${PR_NUMBER}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --run-outcome "${DBT_EXEC_OUTCOME}" \
+            --slim-ci "${SLIM_CI_ACTIVE}" \
+            --clone-target "RO:${BRONZE_DB} | RW:${SILVER_DB}_PR_${PR_NUMBER}, ${GOLD_DB}_PR_${PR_NUMBER}"
+
+      - name: Enforce dbt build status
+        if: ${{ steps.dbt_exec.outcome != 'success' }}
+        run: |
+          echo "::error::Native dbt Slim CI failed. Check the PR comment and Snowflake logs."
+          exit 1

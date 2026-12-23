@@ -1,5 +1,10 @@
-# Automatic PR Zero-Copy Clone & Tester Project Cleanup (uat & prod)
-name: dbt Promotion PR Cleanup (uat & prod)
+# =============================================================================
+# jaffle-shop-snowflake-ops | Consolidated PR Cleanup (uat & prod)
+# =============================================================================
+# Drops ephemeral PR DBT PROJECT object + Silver/Gold zero-copy clones on PR close.
+# =============================================================================
+
+name: dbt PR Cleanup
 
 on:
   pull_request:
@@ -12,34 +17,72 @@ permissions:
   pull-requests: write
 
 jobs:
-  cleanup-uat:
-    if: github.base_ref == 'uat'
-    uses: ./.github/workflows/dbt-pr-cleanup.yml
-    with:
-      project-name: "JAFFLE_SHOP"
-      dbt-projects-db: "DBT_PROJECTS_UAT"
-      dbt-ci-schema: "DBT_CI"
-      silver-database: "UAT_SILVER"
-      gold-database: "UAT_GOLD"
-      snowflake-role: "DBT_OPS_UAT_EXECUTOR"
-      snowflake-warehouse: "DBT_OPS_UAT_WH"
-      github-environment: "ci_uat"
-    secrets:
-      SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
-      SNOWFLAKE_CI_USER: ${{ secrets.SNOWFLAKE_CI_USER }}
+  resolve-env:
+    name: Resolve Cleanup Environment
+    runs-on: ubuntu-latest
+    outputs:
+      gh_env: ${{ steps.map.outputs.gh_env }}
+      dbt_projects_db: ${{ steps.map.outputs.dbt_projects_db }}
+      silver_db: ${{ steps.map.outputs.silver_db }}
+      gold_db: ${{ steps.map.outputs.gold_db }}
+      sf_role: ${{ steps.map.outputs.sf_role }}
+      sf_warehouse: ${{ steps.map.outputs.sf_warehouse }}
+    steps:
+      - id: map
+        run: |
+          if [[ "${{ github.base_ref }}" == "main" ]]; then
+            ENV_U="PROD"; ENV_L="prod"
+          else
+            ENV_U="UAT"; ENV_L="uat"
+          fi
+          {
+            echo "gh_env=ci_${ENV_L}"
+            echo "dbt_projects_db=DBT_PROJECTS_${ENV_U}"
+            echo "silver_db=${ENV_U}_SILVER"
+            echo "gold_db=${ENV_U}_GOLD"
+            echo "sf_role=DBT_OPS_${ENV_U}_EXECUTOR"
+            echo "sf_warehouse=DBT_OPS_${ENV_U}_WH"
+          } >> "${GITHUB_OUTPUT}"
 
-  cleanup-prod:
-    if: github.base_ref == 'main'
-    uses: ./.github/workflows/dbt-pr-cleanup.yml
-    with:
-      project-name: "JAFFLE_SHOP"
-      dbt-projects-db: "DBT_PROJECTS_PROD"
-      dbt-ci-schema: "DBT_CI"
-      silver-database: "PROD_SILVER"
-      gold-database: "PROD_GOLD"
-      snowflake-role: "DBT_OPS_PROD_EXECUTOR"
-      snowflake-warehouse: "DBT_OPS_PROD_WH"
-      github-environment: "ci_prod"
-    secrets:
+  cleanup-pr:
+    name: Drop PR #${{ github.event.pull_request.number }} Snowflake Clones
+    needs: resolve-env
+    runs-on: ubuntu-latest
+    environment: ${{ needs.resolve-env.outputs.gh_env }}
+    env:
       SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
-      SNOWFLAKE_CI_USER: ${{ secrets.SNOWFLAKE_CI_USER }}
+      SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_CI_USER }}
+      SNOWFLAKE_ROLE: ${{ needs.resolve-env.outputs.sf_role }}
+      SNOWFLAKE_WAREHOUSE: ${{ needs.resolve-env.outputs.sf_warehouse }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      PR_PROJECT_FQN: ${{ needs.resolve-env.outputs.dbt_projects_db }}.DBT_CI.JAFFLE_SHOP_PR_${{ github.event.pull_request.number }}
+      PR_SILVER_DB: ${{ needs.resolve-env.outputs.silver_db }}_PR_${{ github.event.pull_request.number }}
+      PR_GOLD_DB: ${{ needs.resolve-env.outputs.gold_db }}_PR_${{ github.event.pull_request.number }}
+
+    steps:
+      - name: Setup Snowflake CLI with OIDC
+        uses: snowflakedb/snowflake-actions@v3
+        with:
+          use-oidc: true
+          cli-version: "3.16"
+
+      - name: Drop ephemeral DBT PROJECT and Medallion PR clones
+        run: |
+          set -euo pipefail
+          snow sql -x -q "
+            DROP DBT PROJECT IF EXISTS ${PR_PROJECT_FQN};
+            DROP DATABASE    IF EXISTS ${PR_SILVER_DB};
+            DROP DATABASE    IF EXISTS ${PR_GOLD_DB};
+          "
+
+      - name: Post cleanup confirmation on PR
+        if: success()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: `🧹 **Snowflake PR Cleanup Complete**\n\n- Dropped dbt project: \`${process.env.PR_PROJECT_FQN}\`\n- Dropped zero-copy clones: \`${process.env.PR_SILVER_DB}\`, \`${process.env.PR_GOLD_DB}\``
+            });

@@ -1,0 +1,29 @@
+# Publish Jaffle Shop dbt Docs to GitHub Pages (supports dbt 1.x --static and dbt 2.x multi-file)
+# Prerequisite: GitHub Repo -> Settings -> Pages -> Source = "GitHub Actions".
+name: Publish dbt Docs to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+  pages: write
+
+jobs:
+  publish-docs:
+    uses: ./.github/workflows/publish-static-docs.yml
+    with:
+      project-name: "JAFFLE_SHOP"
+      dbt-projects-db: "DBT_PROJECTS_PROD"
+      dbt-prod-schema: "PROJECTS"
+      prod-target: "prod"
+      static-mode: true
+      snowflake-role: "DBT_OPS_PROD_EXECUTOR"
+      snowflake-warehouse: "DBT_OPS_PROD_WH"
+      github-environment: "prod"
+    secrets:
+      SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+      SNOWFLAKE_CD_USER: ${{ secrets.SNOWFLAKE_CD_USER }}

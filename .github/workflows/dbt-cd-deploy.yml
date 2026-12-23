@@ -1,0 +1,235 @@
+# =============================================================================
+# dbt-snowflake-ops | Module 1: Reusable Multi-Environment CD Workflow
+# =============================================================================
+# Promotes code across `dev`, `uat`, and `prod` Snowflake DBT PROJECT objects:
+#   - Isolated per-environment GitHub OIDC service user & role
+#   - Optional zero-copy refresh of UAT/DEV Silver & Gold DBs from PROD prior
+#     to deploying & testing (`refresh-clones: "PROD_SILVER:UAT_SILVER,PROD_GOLD:UAT_GOLD"`)
+#   - Medallion `--vars` injection (`bronze_database`, `silver_database`, `gold_database`)
+#   - Optional post-deploy build & ops ingestion into env-scoped `DBT_OPS_<ENV>`
+# =============================================================================
+
+name: dbt Environment CD (Snowflake Native — dev / uat / prod)
+
+on:
+  workflow_call:
+    inputs:
+      environment-name:
+        description: "Target deployment environment label (e.g., dev, uat, prod)"
+        type: string
+        default: "prod"
+      dbt-project-dir:
+        description: "Relative path to the dbt project root"
+        type: string
+        default: "."
+      project-name:
+        description: "Snowflake DBT PROJECT object name (e.g., ANALYTICS)"
+        type: string
+        required: true
+      dbt-projects-db:
+        description: "Snowflake database hosting the target environment's DBT PROJECT object"
+        type: string
+        required: true
+      dbt-schema:
+        description: "Snowflake schema hosting the target environment's DBT PROJECT object"
+        type: string
+        default: "DBT_PROJECTS"
+      dbt-target:
+        description: "Default dbt target in profiles.yml (e.g., dev, uat, prod)"
+        type: string
+        default: "prod"
+      bronze-database:
+        description: "Optional Bronze database passed via --vars bronze_database"
+        type: string
+        default: ""
+      silver-database:
+        description: "Optional Silver database passed via --vars silver_database"
+        type: string
+        default: ""
+      gold-database:
+        description: "Optional Gold database passed via --vars gold_database"
+        type: string
+        default: ""
+      refresh-clones:
+        description: "Optional comma-separated SRC:DST zero-copy DB refreshes before build (e.g., PROD_SILVER:UAT_SILVER,PROD_GOLD:UAT_GOLD)"
+        type: string
+        default: ""
+      ops-database:
+        description: "Snowflake ops database for Module 2/4 ingestion (e.g., DBT_OPS_UAT or DBT_OPS_PROD)"
+        type: string
+        default: "DBT_OPS_PROD"
+      vendor-dbt-deps:
+        description: "Run `dbt deps` in GitHub runner before deploy (use true on trial accounts or without EAI)"
+        type: boolean
+        default: false
+      external-access-integration:
+        description: "Optional Snowflake External Access Integration name for native `dbt deps`"
+        type: string
+        default: ""
+      post-deploy-command:
+        description: "Optional dbt command after deploy (e.g., 'compile', 'build', 'build --select state:modified+', or '')"
+        type: string
+        default: "compile"
+      trigger-ops-ingestion:
+        description: "Call <ops-database>.ARTIFACTS.SP_INGEST_LATEST_RUN & SP_INGEST_MANIFEST_AND_FRESHNESS"
+        type: boolean
+        default: false
+      snowflake-role:
+        description: "Environment-scoped Snowflake role (e.g., DBT_OPS_UAT_ADMIN / DBT_OPS_PROD_ADMIN)"
+        type: string
+        default: "DBT_OPS_PROD_ADMIN"
+      snowflake-warehouse:
+        description: "User-managed Snowflake warehouse"
+        type: string
+        default: "DBT_OPS_PROD_WH"
+      github-environment:
+        description: "GitHub Environment name bound to the Snowflake OIDC service user subject (dev | uat | prod)"
+        type: string
+        default: "prod"
+      snowflake-cli-version:
+        description: "Snowflake CLI version (>= 3.11 required for OIDC)"
+        type: string
+        default: "3.16"
+    secrets:
+      SNOWFLAKE_ACCOUNT:
+        description: "Snowflake account identifier"
+        required: true
+      SNOWFLAKE_CD_USER:
+        description: "Environment-scoped Snowflake OIDC service user (e.g., SVC_GITHUB_DBT_UAT / SVC_GITHUB_DBT_PROD)"
+        required: true
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: dbt-cd-${{ inputs.environment-name }}-${{ inputs.dbt-projects-db }}-${{ inputs.project-name }}
+  cancel-in-progress: false
+
+jobs:
+  deploy-env:
+    name: Deploy ${{ inputs.project-name }} → ${{ inputs.environment-name }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.github-environment }}
+    env:
+      SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+      SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_CD_USER }}
+      SNOWFLAKE_ROLE: ${{ inputs.snowflake-role }}
+      SNOWFLAKE_WAREHOUSE: ${{ inputs.snowflake-warehouse }}
+      TARGET_PROJECT_FQN: ${{ inputs.dbt-projects-db }}.${{ inputs.dbt-schema }}.${{ inputs.project-name }}
+      ENV_NAME: ${{ inputs.environment-name }}
+      BRONZE_DB: ${{ inputs.bronze-database }}
+      SILVER_DB: ${{ inputs.silver-database }}
+      GOLD_DB: ${{ inputs.gold-database }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Snowflake CLI with OIDC
+        uses: snowflakedb/snowflake-actions@v3
+        with:
+          use-oidc: true
+          cli-version: ${{ inputs.snowflake-cli-version }}
+
+      - name: Verify Snowflake OIDC connection
+        run: snow connection test -x
+
+      - name: Optional zero-copy refresh of target databases from upstream (e.g., PROD → UAT)
+        if: ${{ inputs.refresh-clones != '' }}
+        run: |
+          set -euo pipefail
+          IFS=',' read -ra PAIRS <<< "${{ inputs.refresh-clones }}"
+          for PAIR in "${PAIRS[@]}"; do
+            SRC="${PAIR%%:*}"
+            DST="${PAIR##*:}"
+            if [[ -z "${SRC}" || -z "${DST}" || "${SRC}" == "${DST}" ]]; then
+              echo "::error::Invalid refresh-clones entry '${PAIR}'. Expected SRC_DB:DST_DB."
+              exit 1
+            fi
+            echo "Refreshing ${DST} as zero-copy clone of ${SRC}..."
+            snow sql -x -q "
+              CREATE OR REPLACE DATABASE ${DST}
+                CLONE ${SRC}
+                COMMENT = 'Zero-copy refresh from ${SRC} for ${ENV_NAME} deployment (${GITHUB_SHA})';
+            "
+          done
+
+      - name: Vendor dbt packages locally (optional fallback)
+        if: ${{ inputs.vendor-dbt-deps }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet dbt-core dbt-snowflake
+          (cd "${{ inputs.dbt-project-dir }}" && dbt deps)
+
+      - name: Deploy ${{ inputs.environment-name }} DBT PROJECT object
+        run: |
+          set -euo pipefail
+          DEPLOY_ARGS=(
+            dbt deploy "${{ inputs.project-name }}"
+            --source "${{ inputs.dbt-project-dir }}"
+            --database "${{ inputs.dbt-projects-db }}"
+            --schema "${{ inputs.dbt-schema }}"
+            --default-target "${{ inputs.dbt-target }}"
+            --exclude-gitignore
+            --force
+            -x
+          )
+          if [[ "${{ inputs.vendor-dbt-deps }}" == "true" ]]; then
+            DEPLOY_ARGS+=(--no-auto-compile)
+          fi
+          if [[ -n "${{ inputs.external-access-integration }}" ]]; then
+            DEPLOY_ARGS+=(--external-access-integration "${{ inputs.external-access-integration }}")
+          fi
+          snow "${DEPLOY_ARGS[@]}"
+
+      - name: Run post-deploy dbt command (${{ inputs.post-deploy-command }})
+        if: ${{ inputs.post-deploy-command != '' }}
+        run: |
+          set -euo pipefail
+          VARS_JSON=$(python3 - <<'PYEOF'
+          import json, os
+          payload = {"env": os.environ["ENV_NAME"]}
+          if os.environ.get("BRONZE_DB"):
+              payload["bronze_database"] = os.environ["BRONZE_DB"]
+          if os.environ.get("SILVER_DB"):
+              payload["silver_database"] = os.environ["SILVER_DB"]
+          if os.environ.get("GOLD_DB"):
+              payload["gold_database"] = os.environ["GOLD_DB"]
+          print(json.dumps(payload))
+          PYEOF
+          )
+          # Word-split intentionally to support flags like `build --select tag:smoke`
+          # shellcheck disable=SC2086
+          snow dbt execute \
+            --database "${{ inputs.dbt-projects-db }}" \
+            --schema "${{ inputs.dbt-schema }}" \
+            -x \
+            "${{ inputs.project-name }}" \
+            ${{ inputs.post-deploy-command }} \
+            --target "${{ inputs.dbt-target }}" \
+            --vars "${VARS_JSON}"
+
+      - name: Trigger dbt-snowflake-ops artifact & manifest ingestion (optional)
+        if: ${{ inputs.trigger-ops-ingestion }}
+        run: |
+          set -euo pipefail
+          snow sql -x -q "
+            CALL ${{ inputs.ops-database }}.ARTIFACTS.SP_INGEST_LATEST_RUN('${TARGET_PROJECT_FQN}');
+            CALL ${{ inputs.ops-database }}.ARTIFACTS.SP_INGEST_MANIFEST_AND_FRESHNESS('${TARGET_PROJECT_FQN}');
+          "
+
+      - name: Write GitHub Step Summary
+        if: always()
+        run: |
+          {
+            echo "## dbt Deployment Summary (${ENV_NAME})"
+            echo "- **Environment:** \`${ENV_NAME}\`"
+            echo "- **Project:** \`${TARGET_PROJECT_FQN}\`"
+            echo "- **Commit:** \`${GITHUB_SHA}\`"
+            echo "- **Target:** \`${{ inputs.dbt-target }}\`"
+            echo "- **Medallion DBs:** Bronze=\`${BRONZE_DB:-default}\`, Silver=\`${SILVER_DB:-default}\`, Gold=\`${GOLD_DB:-default}\`"
+            echo "- **Post-deploy command:** \`${{ inputs.post-deploy-command || 'skipped' }}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"

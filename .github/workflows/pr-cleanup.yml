@@ -1,0 +1,45 @@
+# Automatic PR Zero-Copy Clone & Tester Project Cleanup (uat & prod)
+name: dbt Promotion PR Cleanup (uat & prod)
+
+on:
+  pull_request:
+    branches: [uat, main]
+    types: [closed]
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+
+jobs:
+  cleanup-uat:
+    if: github.base_ref == 'uat'
+    uses: ./.github/workflows/dbt-pr-cleanup.yml
+    with:
+      project-name: "JAFFLE_SHOP"
+      dbt-projects-db: "DBT_PROJECTS_UAT"
+      dbt-ci-schema: "DBT_CI"
+      silver-database: "UAT_SILVER"
+      gold-database: "UAT_GOLD"
+      snowflake-role: "DBT_OPS_UAT_EXECUTOR"
+      snowflake-warehouse: "DBT_OPS_UAT_WH"
+      github-environment: "ci_uat"
+    secrets:
+      SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+      SNOWFLAKE_CI_USER: ${{ secrets.SNOWFLAKE_CI_USER }}
+
+  cleanup-prod:
+    if: github.base_ref == 'main'
+    uses: ./.github/workflows/dbt-pr-cleanup.yml
+    with:
+      project-name: "JAFFLE_SHOP"
+      dbt-projects-db: "DBT_PROJECTS_PROD"
+      dbt-ci-schema: "DBT_CI"
+      silver-database: "PROD_SILVER"
+      gold-database: "PROD_GOLD"
+      snowflake-role: "DBT_OPS_PROD_EXECUTOR"
+      snowflake-warehouse: "DBT_OPS_PROD_WH"
+      github-environment: "ci_prod"
+    secrets:
+      SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+      SNOWFLAKE_CI_USER: ${{ secrets.SNOWFLAKE_CI_USER }}

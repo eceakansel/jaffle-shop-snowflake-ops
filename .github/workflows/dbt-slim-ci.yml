@@ -1,0 +1,380 @@
+# =============================================================================
+# dbt-snowflake-ops | Module 1: Reusable Multi-Env & Medallion Slim CI Workflow
+# =============================================================================
+# Supports both single-database and Medallion (Bronze / Silver / Gold) setups:
+#   - Passwordless GitHub Actions -> Snowflake OIDC (Workload Identity)
+#   - Reads BRONZE read-only (never wastes time cloning raw landing tables)
+#   - Zero-copy clones writable Medallion layers (SILVER, GOLD, or custom list)
+#     into isolated `<DB>_PR_<NUM>` databases per Pull Request
+#   - Ephemeral PR-scoped DBT PROJECT (--no-auto-compile, --exclude-gitignore)
+#   - Native state import via SYSTEM$DBT_GET_LAST_SUCCESSFUL_RUN_TARGET + --defer
+#   - Rich sticky PR comment parsed directly from run_results.json
+# =============================================================================
+
+name: dbt Slim CI (Snowflake Native — Multi-Env & Medallion)
+
+on:
+  workflow_call:
+    inputs:
+      target-env-label:
+        description: "Target promotion environment label for this PR check (e.g., dev, uat, prod)"
+        type: string
+        default: "prod"
+      dbt-project-dir:
+        description: "Relative path to the dbt project root (containing dbt_project.yml)"
+        type: string
+        default: "."
+      project-name:
+        description: "Base name of the Snowflake DBT PROJECT object (e.g., ANALYTICS)"
+        type: string
+        required: true
+      prod-project-fqn:
+        description: "Reference DBT PROJECT (DB.SCHEMA.PROJECT) used as Slim CI state source (e.g., PROD or UAT)"
+        type: string
+        required: true
+      dbt-projects-db:
+        description: "Snowflake database hosting DBT PROJECT objects"
+        type: string
+        required: true
+      dbt-ci-schema:
+        description: "Snowflake schema hosting ephemeral PR tester DBT PROJECT objects"
+        type: string
+        default: "DBT_CI"
+      bronze-database:
+        description: "Read-only Bronze source database (NOT cloned; passed via --vars bronze_database)"
+        type: string
+        default: ""
+      silver-database:
+        description: "Writable Silver database to zero-copy clone per PR (e.g., PROD_SILVER)"
+        type: string
+        default: ""
+      gold-database:
+        description: "Writable Gold database to zero-copy clone per PR (e.g., PROD_GOLD)"
+        type: string
+        default: ""
+      clone-databases:
+        description: "Optional comma-separated list of writable DBs to clone (overrides silver/gold/prod-data-db)"
+        type: string
+        default: ""
+      prod-data-db:
+        description: "Legacy single-database fallback when not using separate Silver/Gold databases"
+        type: string
+        default: ""
+      clone-mode:
+        description: "Isolation strategy: 'database' (zero-copy clone DBs), 'schema' (PR schema only), or 'none'"
+        type: string
+        default: "database"
+      ci-target:
+        description: "dbt target name defined in profiles.yml for CI execution"
+        type: string
+        default: "ci"
+      slim-selector:
+        description: "dbt selector used when reference state is available"
+        type: string
+        default: "state:modified+"
+      dbt-command:
+        description: "dbt command to run (typically 'build' or 'run')"
+        type: string
+        default: "build"
+      vendor-dbt-deps:
+        description: "Run `dbt deps` in GitHub runner before deploy (use true on trial accounts or without EAI)"
+        type: boolean
+        default: false
+      external-access-integration:
+        description: "Optional Snowflake External Access Integration name for native `dbt deps`"
+        type: string
+        default: ""
+      snowflake-role:
+        description: "Snowflake role for CI execution"
+        type: string
+        default: "DBT_OPS_PROD_EXECUTOR"
+      snowflake-warehouse:
+        description: "User-managed Snowflake warehouse for CI execution"
+        type: string
+        default: "DBT_OPS_PROD_WH"
+      github-environment:
+        description: "GitHub Environment name bound to the Snowflake OIDC service user subject"
+        type: string
+        default: "ci"
+      snowflake-cli-version:
+        description: "Snowflake CLI version (>= 3.11 required for OIDC)"
+        type: string
+        default: "3.16"
+      reporter-script-path:
+        description: "Path to post_pr_summary.py in the calling repo"
+        type: string
+        default: "modules/01-ci-cd/scripts/post_pr_summary.py"
+    secrets:
+      SNOWFLAKE_ACCOUNT:
+        description: "Snowflake account identifier (e.g., orgname-accountname)"
+        required: true
+      SNOWFLAKE_CI_USER:
+        description: "Snowflake OIDC service user (e.g., SVC_GITHUB_DBT_CI)"
+        required: true
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: dbt-slim-ci-${{ inputs.target-env-label }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  slim-ci:
+    name: Slim CI [${{ inputs.target-env-label }}] (PR #${{ github.event.pull_request.number }})
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.github-environment }}
+    env:
+      SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+      SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_CI_USER }}
+      SNOWFLAKE_ROLE: ${{ inputs.snowflake-role }}
+      SNOWFLAKE_WAREHOUSE: ${{ inputs.snowflake-warehouse }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      PR_PROJECT_NAME: ${{ inputs.project-name }}_PR_${{ github.event.pull_request.number }}
+      PROD_PROJECT_FQN: ${{ inputs.prod-project-fqn }}
+      BRONZE_DB: ${{ inputs.bronze-database }}
+      SILVER_DB: ${{ inputs.silver-database }}
+      GOLD_DB: ${{ inputs.gold-database }}
+      CLONE_DBS_INPUT: ${{ inputs.clone-databases }}
+      LEGACY_DATA_DB: ${{ inputs.prod-data-db }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Snowflake CLI with OIDC
+        uses: snowflakedb/snowflake-actions@v3
+        with:
+          use-oidc: true
+          cli-version: ${{ inputs.snowflake-cli-version }}
+
+      - name: Verify Snowflake OIDC connection
+        run: snow connection test -x
+
+      - name: Resolve Medallion databases and provision isolated PR environment (${{ inputs.clone-mode }})
+        id: env_prep
+        run: |
+          set -euo pipefail
+          # Determine writable databases to isolate for this PR
+          TARGET_DBS=$(python3 - <<'PYEOF'
+          import os
+          raw = os.environ.get("CLONE_DBS_INPUT", "").strip()
+          if raw:
+              dbs = [d.strip() for d in raw.split(",") if d.strip()]
+          else:
+              dbs = [
+                  os.environ.get("SILVER_DB", "").strip(),
+                  os.environ.get("GOLD_DB", "").strip(),
+              ]
+              dbs = [d for d in dbs if d]
+              if not dbs and os.environ.get("LEGACY_DATA_DB", "").strip():
+                  dbs = [os.environ["LEGACY_DATA_DB"].strip()]
+          # Preserve order, deduplicate
+          seen = []
+          for d in dbs:
+              if d not in seen:
+                  seen.append(d)
+          print(",".join(seen))
+          PYEOF
+          )
+
+          echo "clone_list=${TARGET_DBS}" >> "${GITHUB_OUTPUT}"
+          CLONE_LABELS=()
+
+          IFS=',' read -ra DB_ARRAY <<< "${TARGET_DBS}"
+          for DB in "${DB_ARRAY[@]}"; do
+            [[ -z "${DB}" ]] && continue
+            case "${{ inputs.clone-mode }}" in
+              database)
+                PR_DB="${DB}_PR_${PR_NUMBER}"
+                echo "Zero-copy cloning ${DB} -> ${PR_DB}..."
+                snow sql -x -q "
+                  CREATE OR REPLACE DATABASE ${PR_DB}
+                    CLONE ${DB}
+                    COMMENT = 'Ephemeral zero-copy clone for GitHub PR #${PR_NUMBER}';
+                "
+                CLONE_LABELS+=("${PR_DB}")
+                ;;
+              schema)
+                echo "Creating isolated PR schema ${DB}.PR_${PR_NUMBER}..."
+                snow sql -x -q "
+                  CREATE OR REPLACE SCHEMA ${DB}.PR_${PR_NUMBER}
+                    COMMENT = 'Ephemeral schema for GitHub PR #${PR_NUMBER}';
+                "
+                CLONE_LABELS+=("${DB}.PR_${PR_NUMBER}")
+                ;;
+              none)
+                echo "clone-mode=none: skipping provisioning for ${DB}."
+                CLONE_LABELS+=("${DB}")
+                ;;
+              *)
+                echo "::error::Unsupported clone-mode '${{ inputs.clone-mode }}'. Use 'database', 'schema', or 'none'."
+                exit 1
+                ;;
+            esac
+          done
+
+          SUMMARY_TARGETS=$(IFS=', '; echo "${CLONE_LABELS[*]:-none}")
+          if [[ -n "${BRONZE_DB}" ]]; then
+            SUMMARY_TARGETS="RO:${BRONZE_DB} | RW:${SUMMARY_TARGETS}"
+          fi
+          echo "clone_summary=${SUMMARY_TARGETS}" >> "${GITHUB_OUTPUT}"
+
+      - name: Vendor dbt packages locally in CI (optional fallback)
+        if: ${{ inputs.vendor-dbt-deps }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet dbt-core dbt-snowflake
+          (cd "${{ inputs.dbt-project-dir }}" && dbt deps)
+
+      - name: Deploy ephemeral PR DBT PROJECT object
+        run: |
+          set -euo pipefail
+          DEPLOY_ARGS=(
+            dbt deploy "${PR_PROJECT_NAME}"
+            --source "${{ inputs.dbt-project-dir }}"
+            --database "${{ inputs.dbt-projects-db }}"
+            --schema "${{ inputs.dbt-ci-schema }}"
+            --default-target "${{ inputs.ci-target }}"
+            --no-auto-compile
+            --exclude-gitignore
+            --force
+            -x
+          )
+          if [[ -n "${{ inputs.external-access-integration }}" ]]; then
+            DEPLOY_ARGS+=(--external-access-integration "${{ inputs.external-access-integration }}")
+          fi
+          snow "${DEPLOY_ARGS[@]}"
+
+      - name: Check reference state availability for Slim CI
+        id: prod_state
+        run: |
+          set -euo pipefail
+          STATE_RESULT=$(snow sql -x --format json -q "
+            SELECT SYSTEM\$DBT_GET_LAST_SUCCESSFUL_RUN_TARGET('${PROD_PROJECT_FQN}') AS state_target;
+          " 2>/dev/null || echo "[]")
+
+          HAS_STATE=$(python3 -c "
+          import json, sys
+          raw = sys.stdin.read().strip()
+          try:
+              rows = json.loads(raw)
+              val = rows[0].get('STATE_TARGET') or rows[0].get('state_target') if rows else None
+              print('true' if val else 'false')
+          except Exception:
+              print('false')
+          " <<< "${STATE_RESULT}")
+
+          echo "has_state=${HAS_STATE}" >> "${GITHUB_OUTPUT}"
+          echo "Reference state available: ${HAS_STATE}"
+
+      - name: Execute native dbt Slim CI on Snowflake
+        id: dbt_exec
+        continue-on-error: true
+        env:
+          CLONE_MODE: ${{ inputs.clone-mode }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${{ inputs.vendor-dbt-deps }}" != "true" && -n "${{ inputs.external-access-integration }}" ]]; then
+            echo "Running native dbt deps using EAI ${{ inputs.external-access-integration }}..."
+            snow dbt execute \
+              --database "${{ inputs.dbt-projects-db }}" \
+              --schema "${{ inputs.dbt-ci-schema }}" \
+              -x \
+              "${PR_PROJECT_NAME}" \
+              deps --target "${{ inputs.ci-target }}"
+          fi
+
+          VARS_JSON=$(python3 - <<'PYEOF'
+          import json, os
+          pr_num = int(os.environ["PR_NUMBER"])
+          mode = os.environ["CLONE_MODE"]
+          bronze = os.environ.get("BRONZE_DB", "").strip()
+          silver = os.environ.get("SILVER_DB", "").strip()
+          gold = os.environ.get("GOLD_DB", "").strip()
+          legacy = os.environ.get("LEGACY_DATA_DB", "").strip()
+
+          def pr_db(db: str) -> str:
+              return f"{db}_PR_{pr_num}" if (db and mode == "database") else db
+
+          payload = {
+              "env": "ci",
+              "pr_number": pr_num,
+              "pr_schema": f"PR_{pr_num}",
+          }
+          if bronze:
+              payload["bronze_database"] = bronze
+          if silver:
+              payload["silver_database"] = pr_db(silver)
+          if gold:
+              payload["gold_database"] = pr_db(gold)
+          if legacy:
+              payload["pr_database"] = pr_db(legacy)
+          elif silver:
+              payload["pr_database"] = pr_db(silver)
+          print(json.dumps(payload))
+          PYEOF
+          )
+          echo "Passing dbt --vars: ${VARS_JSON}"
+
+          EXEC_PREFIX=(
+            snow dbt execute
+            --database "${{ inputs.dbt-projects-db }}"
+            --schema "${{ inputs.dbt-ci-schema }}"
+            -x
+          )
+
+          if [[ "${{ steps.prod_state.outputs.has_state }}" == "true" ]]; then
+            echo "Running Slim CI (${{ inputs.slim-selector }}) deferred to ${PROD_PROJECT_FQN}..."
+            "${EXEC_PREFIX[@]}" \
+              --import "SYSTEM\$DBT_GET_LAST_SUCCESSFUL_RUN_TARGET('${PROD_PROJECT_FQN}') AS 'state'" \
+              "${PR_PROJECT_NAME}" \
+              "${{ inputs.dbt-command }}" \
+              --target "${{ inputs.ci-target }}" \
+              --state ./imports/state \
+              --defer \
+              --select "${{ inputs.slim-selector }}" \
+              --vars "${VARS_JSON}"
+          else
+            echo "::warning::No previous successful run found for ${PROD_PROJECT_FQN}. Falling back to full ${{ inputs.dbt-command }}."
+            "${EXEC_PREFIX[@]}" \
+              "${PR_PROJECT_NAME}" \
+              "${{ inputs.dbt-command }}" \
+              --target "${{ inputs.ci-target }}" \
+              --vars "${VARS_JSON}"
+          fi
+
+      - name: Fetch run_results.json and post rich PR summary comment
+        if: always() && github.event_name == 'pull_request'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          DBT_EXEC_OUTCOME: ${{ steps.dbt_exec.outcome }}
+          SLIM_CI_ACTIVE: ${{ steps.prod_state.outputs.has_state }}
+          CLONE_SUMMARY: ${{ steps.env_prep.outputs.clone_summary }}
+        run: |
+          set -euo pipefail
+          if [[ -f "${{ inputs.reporter-script-path }}" ]]; then
+            python3 "${{ inputs.reporter-script-path }}" \
+              --database "${{ inputs.dbt-projects-db }}" \
+              --schema "${{ inputs.dbt-ci-schema }}" \
+              --project "${PR_PROJECT_NAME}" \
+              --pr-number "${PR_NUMBER}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --run-outcome "${DBT_EXEC_OUTCOME}" \
+              --slim-ci "${SLIM_CI_ACTIVE}" \
+              --clone-target "${CLONE_SUMMARY}"
+          else
+            echo "::warning::Reporter script not found at ${{ inputs.reporter-script-path }}. Skipping PR comment."
+          fi
+
+      - name: Enforce dbt build status
+        if: ${{ steps.dbt_exec.outcome != 'success' }}
+        run: |
+          echo "::error::Native dbt Slim CI execution failed. See the PR summary comment and Snowflake logs above."
+          exit 1

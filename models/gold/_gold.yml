@@ -1,0 +1,54 @@
+version: 2
+
+models:
+  - name: fct_orders
+    description: "Gold order fact table with payment-method breakdown and total USD revenue."
+    meta:
+      owner: "analytics-engineering"
+    columns:
+      - name: order_id
+        description: "Primary key for order fact."
+        data_tests: [unique, not_null]
+      - name: customer_id
+        description: "Foreign key to dim_customers."
+        data_tests: [not_null]
+      - name: order_date
+        description: "Date the order was placed."
+        data_tests: [not_null]
+      - name: status
+        description: "Order fulfillment status."
+      - name: amount_usd
+        description: "Total order value across all payment methods in USD."
+        data_tests: [not_null]
+
+  - name: dim_customers
+    description: "Gold customer 360 dimension with order history and lifetime value (LTV)."
+    meta:
+      owner: "analytics-engineering"
+    columns:
+      - name: customer_id
+        description: "Primary key for customer dimension."
+        data_tests: [unique, not_null]
+      - name: first_name
+        description: "Customer first name."
+      - name: last_name
+        description: "Customer last name initial."
+      - name: number_of_orders
+        description: "Total lifetime orders placed by the customer."
+        data_tests: [not_null]
+      - name: lifetime_value_usd
+        description: "Total lifetime spend in USD."
+        data_tests: [not_null]
+
+exposures:
+  - name: executive_revenue_dashboard
+    label: "Executive Revenue & LTV Dashboard"
+    type: dashboard
+    maturity: high
+    description: "BI dashboard powered by Gold Jaffle Shop marts."
+    owner:
+      name: "Analytics Engineering"
+      email: "analytics@example.com"
+    depends_on:
+      - ref('fct_orders')
+      - ref('dim_customers')

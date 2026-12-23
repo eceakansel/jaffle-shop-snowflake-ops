@@ -1,0 +1,82 @@
+# Multi-Environment Promotion CD (develop -> dev, uat -> uat, main -> prod)
+# Pre-configured for Snowflake Trial (`vendor-dbt-deps: true`) + ops artifact ingestion.
+name: dbt Multi-Env Promotion CD (dev → uat → prod)
+
+on:
+  push:
+    branches: [develop, uat, main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy-dev:
+    if: github.ref == 'refs/heads/develop'
+    uses: ./.github/workflows/dbt-cd-deploy.yml
+    with:
+      environment-name: "dev"
+      project-name: "JAFFLE_SHOP"
+      dbt-projects-db: "DBT_PROJECTS_DEV"
+      dbt-schema: "PROJECTS"
+      dbt-target: "dev"
+      bronze-database: "DEV_BRONZE"
+      silver-database: "DEV_SILVER"
+      gold-database: "DEV_GOLD"
+      ops-database: "DBT_OPS_DEV"
+      vendor-dbt-deps: true
+      post-deploy-command: "build"
+      trigger-ops-ingestion: true
+      snowflake-role: "DBT_OPS_DEV_ADMIN"
+      snowflake-warehouse: "DBT_OPS_DEV_WH"
+      github-environment: "dev"
+    secrets:
+      SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+      SNOWFLAKE_CD_USER: ${{ secrets.SNOWFLAKE_CD_USER }}
+
+  deploy-uat:
+    if: github.ref == 'refs/heads/uat'
+    uses: ./.github/workflows/dbt-cd-deploy.yml
+    with:
+      environment-name: "uat"
+      project-name: "JAFFLE_SHOP"
+      dbt-projects-db: "DBT_PROJECTS_UAT"
+      dbt-schema: "PROJECTS"
+      dbt-target: "uat"
+      bronze-database: "UAT_BRONZE"
+      silver-database: "UAT_SILVER"
+      gold-database: "UAT_GOLD"
+      ops-database: "DBT_OPS_UAT"
+      vendor-dbt-deps: true
+      post-deploy-command: "build"
+      trigger-ops-ingestion: true
+      snowflake-role: "DBT_OPS_UAT_ADMIN"
+      snowflake-warehouse: "DBT_OPS_UAT_WH"
+      github-environment: "uat"
+    secrets:
+      SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+      SNOWFLAKE_CD_USER: ${{ secrets.SNOWFLAKE_CD_USER }}
+
+  deploy-prod:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/dbt-cd-deploy.yml
+    with:
+      environment-name: "prod"
+      project-name: "JAFFLE_SHOP"
+      dbt-projects-db: "DBT_PROJECTS_PROD"
+      dbt-schema: "PROJECTS"
+      dbt-target: "prod"
+      bronze-database: "PROD_BRONZE"
+      silver-database: "PROD_SILVER"
+      gold-database: "PROD_GOLD"
+      ops-database: "DBT_OPS_PROD"
+      vendor-dbt-deps: true
+      post-deploy-command: "build"
+      trigger-ops-ingestion: true
+      snowflake-role: "DBT_OPS_PROD_ADMIN"
+      snowflake-warehouse: "DBT_OPS_PROD_WH"
+      github-environment: "prod"
+    secrets:
+      SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+      SNOWFLAKE_CD_USER: ${{ secrets.SNOWFLAKE_CD_USER }}

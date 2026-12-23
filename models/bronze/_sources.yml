@@ -1,0 +1,29 @@
+version: 2
+
+sources:
+  - name: jaffle_shop_bronze
+    description: "Raw Jaffle Shop landing tables seeded into <ENV>_BRONZE.RAW_JAFFLE_SHOP."
+    database: "{{ var('bronze_database', (target.name | upper | replace('CI_', '')) ~ '_BRONZE') }}"
+    schema: "{{ target.schema ~ '_raw_jaffle_shop' if target.name == 'dev' else 'raw_jaffle_shop' }}"
+    freshness:
+      warn_after: { count: 24, period: hour }
+      error_after: { count: 72, period: hour }
+    tables:
+      - name: raw_customers
+        description: "Raw customer records loaded from operational CRM."
+        columns:
+          - name: id
+            description: "Primary key for raw customer."
+            data_tests: [unique, not_null]
+      - name: raw_orders
+        description: "Raw e-commerce order headers."
+        columns:
+          - name: id
+            description: "Primary key for raw order."
+            data_tests: [unique, not_null]
+      - name: raw_payments
+        description: "Raw payment transactions (amounts stored in cents)."
+        columns:
+          - name: id
+            description: "Primary key for raw payment."
+            data_tests: [unique, not_null]

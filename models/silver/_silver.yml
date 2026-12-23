@@ -1,0 +1,63 @@
+version: 2
+
+models:
+  - name: stg_customers
+    description: "Cleansed Silver customer dimension staging view."
+    meta:
+      owner: "analytics-engineering"
+    columns:
+      - name: customer_id
+        description: "Unique identifier for a customer."
+        data_tests: [unique, not_null]
+      - name: first_name
+        description: "Customer first name."
+      - name: last_name
+        description: "Customer last name initial."
+
+  - name: stg_orders
+    description: "Cleansed Silver order staging view with typed order_date."
+    meta:
+      owner: "analytics-engineering"
+    columns:
+      - name: order_id
+        description: "Unique identifier for an order."
+        data_tests: [unique, not_null]
+      - name: customer_id
+        description: "Foreign key to stg_customers."
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('stg_customers')
+              field: customer_id
+      - name: order_date
+        description: "Date the order was placed."
+        data_tests: [not_null]
+      - name: status
+        description: "Fulfillment lifecycle status."
+        data_tests:
+          - accepted_values:
+              values: ['placed', 'shipped', 'completed', 'return_pending', 'returned']
+
+  - name: stg_payments
+    description: "Cleansed Silver payment records converted from cents to USD."
+    meta:
+      owner: "analytics-engineering"
+    columns:
+      - name: payment_id
+        description: "Unique identifier for a payment record."
+        data_tests: [unique, not_null]
+      - name: order_id
+        description: "Foreign key to stg_orders."
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('stg_orders')
+              field: order_id
+      - name: payment_method
+        description: "Payment tender type."
+        data_tests:
+          - accepted_values:
+              values: ['credit_card', 'coupon', 'bank_transfer', 'gift_card']
+      - name: amount_usd
+        description: "Payment amount in US dollars."
+        data_tests: [not_null]

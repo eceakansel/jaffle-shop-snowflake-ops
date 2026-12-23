@@ -1,0 +1,57 @@
+# Multi-Env & Medallion profiles.yml for Jaffle Shop on Snowflake
+# - Local CLI testing (`dbt build --target dev`): uses SNOWFLAKE_ACCOUNT / SNOWFLAKE_USER + externalbrowser
+# - Inside Snowflake Workspaces / DBT PROJECT: account & user placeholders are ignored (active session used)
+
+jaffle_shop:
+  target: dev
+  outputs:
+    dev:
+      type: snowflake
+      account: "{{ env_var('SNOWFLAKE_ACCOUNT', 'placeholder') }}"
+      user: "{{ env_var('SNOWFLAKE_USER', 'placeholder') }}"
+      authenticator: "{{ env_var('SNOWFLAKE_AUTHENTICATOR', 'externalbrowser') }}"
+      role: DBT_OPS_DEV_EXECUTOR
+      warehouse: DBT_OPS_DEV_WH
+      database: DEV_SILVER
+      schema: "{{ env_var('DBT_USER_SCHEMA', 'DEV_' ~ (env_var('USER', 'SANDBOX') | upper | replace('-', '_') | replace('.', '_'))) }}"
+      threads: 4
+
+    ci_uat:
+      type: snowflake
+      account: placeholder
+      user: placeholder
+      role: DBT_OPS_UAT_EXECUTOR
+      warehouse: DBT_OPS_UAT_WH
+      database: UAT_SILVER
+      schema: PUBLIC
+      threads: 4
+
+    ci_prod:
+      type: snowflake
+      account: placeholder
+      user: placeholder
+      role: DBT_OPS_PROD_EXECUTOR
+      warehouse: DBT_OPS_PROD_WH
+      database: PROD_SILVER
+      schema: PUBLIC
+      threads: 4
+
+    uat:
+      type: snowflake
+      account: placeholder
+      user: placeholder
+      role: DBT_OPS_UAT_EXECUTOR
+      warehouse: DBT_OPS_UAT_WH
+      database: UAT_SILVER
+      schema: PUBLIC
+      threads: 4
+
+    prod:
+      type: snowflake
+      account: placeholder
+      user: placeholder
+      role: DBT_OPS_PROD_EXECUTOR
+      warehouse: DBT_OPS_PROD_WH
+      database: PROD_SILVER
+      schema: PUBLIC
+      threads: 4

@@ -1,0 +1,16 @@
+id,user_id,order_date,status
+1,1,2026-11-01,returned
+2,3,2026-11-02,completed
+3,9,2026-11-04,completed
+4,4,2026-11-05,completed
+5,6,2026-11-06,completed
+6,5,2026-11-07,completed
+7,2,2026-11-09,completed
+8,1,2026-11-11,completed
+9,3,2026-11-12,return_pending
+10,7,2026-11-14,completed
+11,8,2026-11-16,shipped
+12,10,2026-11-18,completed
+13,2,2026-11-20,placed
+14,6,2026-11-22,completed
+15,9,2026-11-25,completed

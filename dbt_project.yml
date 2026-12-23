@@ -1,0 +1,37 @@
+# =============================================================================
+# Jaffle Shop Medallion dbt Project (Native dbt Projects on Snowflake PoC)
+# =============================================================================
+name: "jaffle_shop"
+version: "1.0.0"
+config-version: 2
+
+profile: "jaffle_shop"
+
+model-paths: ["models"]
+seed-paths: ["seeds"]
+test-paths: ["tests"]
+macro-paths: ["macros"]
+
+clean-targets:
+  - "target"
+  - "dbt_packages"
+  - "logs"
+
+seeds:
+  jaffle_shop:
+    +database: bronze
+    +schema: raw_jaffle_shop
+    +quote_columns: false
+
+models:
+  jaffle_shop:
+    silver:
+      +database: silver
+      +schema: staging
+      +materialized: view
+      +tags: ["medallion:silver"]
+    gold:
+      +database: gold
+      +schema: marts
+      +materialized: table
+      +tags: ["medallion:gold"]
